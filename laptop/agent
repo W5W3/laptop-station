@@ -108,6 +108,18 @@ case "$cmd" in
     else
       echo screen=none
     fi
+    [ -e /sys/class/graphics/fb0/bits_per_pixel ] && echo "bpp=$(cat /sys/class/graphics/fb0/bits_per_pixel)"
+    grep -q 'vga=ask' /proc/cmdline && echo vgaask=1
+    # The kernel's boot data: the video mode it really set (vid_mode, offset 0x1FA) and the screen's EDID as the
+    # video BIOS reported it (offset 0x140), whose first detailed timing is the panel's native size.
+    BP=/sys/kernel/boot_params/data
+    if [ -r $BP ]; then
+      od -An -tu1 -v -j506 -N2 $BP | awk 'NF==2{printf "vidmode=0x%03X\n", $1+$2*256}'
+      od -An -tu1 -v -j320 -N128 $BP | tr -s ' \n' '\n\n' | awk 'NF{b[n++]=$1}
+        END{ if (n==128 && b[0]==0 && b[1]==255 && b[7]==0 && (b[54]||b[55])) {
+               w=b[56]+int(b[58]/16)*256; h=b[59]+int(b[61]/16)*256
+               if (w>=320 && h>=200) printf "panel=%dx%d\n", w, h } }'
+    fi
     echo "loaded=$(ls /usr/local/tce.installed 2>/dev/null | tr '\n' ',' | sed 's/,$//')"
     p=$(play_pid); [ -n "$p" ] && echo playing=1 || echo playing=0
     ;;

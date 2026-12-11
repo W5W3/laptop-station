@@ -181,7 +181,13 @@ link to is already in the base system, so the mirror carries no extra dependenci
   no DVD menus: you pick the title in the app, where the main video is marked. The controls are Pause, ±30 s and
   Stop. Stop also deletes the player from the laptop's RAM.
 - The **Laptop screen mode** setting on the DVD tab takes effect at the laptop's next start, because it is a
-  kernel boot option.
+  kernel boot option. The list has the standard VESA modes (640x480 to 1600x1200, 16-bit colour), but a laptop's
+  BIOS offers only some of them, and panels such as 1280x800 or 1400x1050 use mode numbers that its maker chose.
+  **Choose on laptop** boots with `vga=ask`: at the prompt on the laptop's screen press **Enter**, and the kernel
+  lists every mode the video BIOS has; type the number of the one you want. The app reads back the mode the kernel
+  set, and saves it as e.g. `1400x1050 (0x345)` for later starts. If the BIOS reports the panel's EDID, the
+  status line and the Log tab also show the panel's own resolution. A mode the laptop doesn't have makes the kernel
+  ask in the same way.
 
 ## Troubleshooting
 

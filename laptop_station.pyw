@@ -963,6 +963,8 @@ class App:
         total = int(st.get("memtotal_kb", 0))
         fits = max(0, self.mem_kb * 1024 - 48 * 2**20) / WAV_BPS
         screen = st.get("screen", "none")
+        if st.get("panel") and st["panel"] != screen:
+            screen = f"{'text only' if screen == 'none' else screen}, panel {st['panel']}"
         txt = (f"Laptop RAM: {total // 1024} MB, {self.mem_kb // 1024} MB free (audio CDs up to {fmt_time(min(fits, CD_MAX_SEC))})"
                f"   |   Disc drive: {'yes' if st.get('cd') == '1' else 'no'}   |   Floppy: {'yes' if st.get('floppy') == '1' else 'no'}"
                f"   |   Screen: {'text only' if screen == 'none' else screen}")
@@ -970,8 +972,30 @@ class App:
         self.post(self.status.configure, {"text": "Laptop: READY", "foreground": "#070"})
         self.log(f"laptop: {total // 1024} MB RAM, {self.mem_kb // 1024} MB free; packages in RAM: {st.get('loaded') or 'none'}")
         self.laptop_up = True
+        self.learn_screen_mode(st)
         self.post(self.mix_refresh)
         return st
+
+    def learn_screen_mode(self, st):
+        """After a start with 'Choose on laptop': remember the mode picked there, for the following starts."""
+        if st.get("vgaask") != "1" or self.cfg.get("screen") != bootcfg.ASK or getattr(self, "_asked_once", False):
+            return
+        self._asked_once = True
+        try:
+            vid = int(st.get("vidmode", "0"), 16)
+        except ValueError:
+            vid = 0
+        size = st.get("screen", "none")
+        if 0x200 <= vid <= 0x7FF and "x" in size:
+            w, h = (int(n) for n in size.split("x")[:2])
+            name = bootcfg.learned_name(w, h, int(st.get("bpp", 16) or 16), vid)
+            self.log(f"Laptop screen: you picked {size} (VESA mode {vid:#x}). It is now the screen mode for the next starts.")
+            self.post(self.dvd.remember_screen, name)
+        else:
+            self.log("Laptop screen: no graphics mode was picked on the laptop, so it is in text mode. "
+                     "'Choose on laptop' will show the list again at the next start.")
+        if st.get("panel"):
+            self.log(f"Laptop panel's own resolution (from its EDID): {st['panel']}. That mode gives the sharpest picture.")
 
     # ---- session
     def start_session(self):

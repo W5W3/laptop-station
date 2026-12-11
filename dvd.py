@@ -132,12 +132,19 @@ class DvdTab:
         srow = ttk.Frame(pf)
         srow.pack(fill="x", pady=(6, 0))
         ttk.Label(srow, text="Laptop screen mode:").pack(side="left")
-        self.v_screen = tk.StringVar(value=a.cfg.get("screen", "1024x768"))
-        cb = ttk.Combobox(srow, textvariable=self.v_screen, values=self.screen_modes, width=10, state="readonly")
+        saved = a.cfg.get("screen", "1024x768")
+        if saved not in self.screen_modes:                 # a mode picked on the laptop, e.g. "1400x1050 (0x345)"
+            self.screen_modes.insert(-1, saved)
+        self.v_screen = tk.StringVar(value=saved)
+        self.screen_cb = cb = ttk.Combobox(srow, textvariable=self.v_screen, values=self.screen_modes, width=18,
+                                           state="readonly")
         cb.pack(side="left", padx=4)
         cb.bind("<<ComboboxSelected>>", lambda e: self.screen_changed())
-        ttk.Label(srow, foreground="#555", text="Used from the laptop's next start. 'Off' keeps the plain text screen "
-                                                "(DVDs can then only be saved, not played).").pack(side="left", padx=6)
+        ttk.Label(srow, foreground="#555", wraplength=620, justify="left",
+                  text="Used from the laptop's next start. 'Off' keeps the plain text screen (DVDs can then only be "
+                       "saved, not played). A mode the laptop doesn't have makes it ask on its screen. "
+                       "'Choose on laptop' lists every mode its BIOS offers (press Enter at the prompt, then type "
+                       "the mode's number); the app remembers the one you pick.").pack(side="left", padx=6)
 
         ttk.Label(f, foreground="#555", wraplength=940, justify="left",
                   text="Works with DVDs that have no copy protection: home videos, camcorder discs, DVDs you burned, "
@@ -152,6 +159,14 @@ class DvdTab:
             self.app.apply_screen_mode()
         except Exception as e:
             self.app.log(f"screen mode: {e}")
+
+    def remember_screen(self, name):
+        """Select a mode picked on the laptop (main thread). Earlier picks stay in the list."""
+        if name not in self.screen_modes:
+            self.screen_modes.insert(-1, name)
+            self.screen_cb.configure(values=self.screen_modes)
+        self.v_screen.set(name)
+        self.screen_changed()
 
     def settings(self):
         return {"dvd_deint": self.v_deint.get(), "dvd_vol": self.v_vol.get(), "screen": self.v_screen.get()}

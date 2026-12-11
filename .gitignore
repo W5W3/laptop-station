@@ -1,0 +1,11 @@
+# built / downloaded by tools/setup.py
+/tftproot/
+/cache/
+# made on each computer: never commit
+/keys/
+/settings.json
+/netd-state.json
+/station.log
+__pycache__/
+*.pyc
+*.part

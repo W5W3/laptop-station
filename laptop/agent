@@ -1,0 +1,349 @@
+#!/bin/sh
+# Laptop Station agent (runs on the laptop, from RAM).
+# The PC runs: ssh tc@192.168.50.2 sudo /opt/station/agent <command> [args]
+# Tools are loaded from the PC only when a command first needs them (see need()), so the laptop's RAM
+# holds only what has actually been used since it booted.
+# Burn options may follow a burn command in any order: dummy (laser off), speed=N, Ns (track size in sectors).
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+CD=/dev/sr0
+FD=/dev/fd0
+MNT=/mnt/floppy
+DISC=/mnt/disc
+PLAY=/tmp/play
+MIRROR=http://192.168.50.1
+
+cmd="$1"; shift
+DUMMY=; SPEED=; TSIZE=; MODE=; SS=0; DEINT=; KEEP=; VOL=; AR=43; SKIP=0
+for a in "$@"; do
+  case "$a" in
+    dummy) DUMMY=-dummy ;;
+    speed=[0-9]|speed=[0-9][0-9]) SPEED="$a" ;;
+    [0-9]*s) case "${a%s}" in ''|*[!0-9]*) ;; *) TSIZE="${a%s}" ;; esac ;;
+    fast|all) MODE="$a" ;;
+    720|1440) MODE="$a" ;;
+    ss=*) case "${a#ss=}" in ''|*[!0-9]*) ;; *) SS="${a#ss=}" ;; esac ;;
+    vol=*) case "${a#vol=}" in ''|*[!0-9]*) ;; *) VOL="${a#vol=}" ;; esac ;;
+    deint) DEINT=1 ;;
+    ar=169|ar=43) AR="${a#ar=}" ;;
+    keep) KEEP=1 ;;
+    skip=*) case "${a#skip=}" in ''|*[!0-9]*) ;; *) SKIP="${a#skip=}" ;; esac ;;
+  esac
+done
+
+num() { case "$1" in ''|*[!0-9]*) echo "bad number: $1" >&2; exit 2;; esac; }
+
+need() {                                 # load Tiny Core packages from the PC's mirror on first use
+  for p in "$@"; do
+    [ -e "/usr/local/tce.installed/$p" ] && continue
+    echo "loading $p $(date)" >> /tmp/station.log
+    su tc -c "tce-load -wi $p" >> /tmp/station.log 2>&1 || { echo "could not load $p from the PC" >&2; exit 5; }
+  done
+}
+
+disc_release() { umount $DISC 2>/dev/null; }
+
+disc_mount() {                           # read-only mount of a data/video disc (ISO 9660, or UDF if available)
+  grep -q " $DISC " /proc/mounts && return 0
+  mkdir -p $DISC
+  mount -t iso9660 -o ro $CD $DISC 2>/dev/null && return 0
+  modprobe udf 2>/dev/null
+  mount -t udf -o ro $CD $DISC 2>/dev/null && return 0
+  echo "cannot read the disc (no disc, a music CD, or an unsupported format)" >&2
+  exit 3
+}
+
+video_ts() {                             # the VIDEO_TS folder (iso9660 shows names in lower case)
+  for d in $DISC/video_ts $DISC/VIDEO_TS; do [ -d "$d" ] && { echo "$d"; return 0; }; done
+  echo "this disc has no VIDEO_TS folder, so it is not a video DVD" >&2
+  exit 4
+}
+
+title_files() {                          # VOB files of title set $1 (01..99) in play order, one per line
+  ls "$1" | grep -i "^vts_$2_[1-9]\.vob$" | sort | sed "s|^|$1/|"
+}
+
+play_pid() { [ -f $PLAY/pid ] && kill -0 "$(cat $PLAY/pid)" 2>/dev/null && cat $PLAY/pid; }
+
+play_kill() {
+  p=$(play_pid)
+  if [ -n "$p" ]; then
+    kill -CONT "$p" 2>/dev/null; kill "$p" 2>/dev/null
+    i=0; while kill -0 "$p" 2>/dev/null && [ $i -lt 20 ]; do sleep 0.1; i=$((i+1)); done
+    kill -9 "$p" 2>/dev/null
+  fi
+  rm -f $PLAY/pid $PLAY/paused
+}
+
+fdsetup() {                              # floppy driver + fixed-format device nodes (block major 2)
+  modprobe floppy 2>/dev/null
+  [ -b /dev/fd0u1440 ] || mknod /dev/fd0u1440 b 2 28
+  [ -b /dev/fd0u720 ]  || mknod /dev/fd0u720  b 2 16
+  mkdir -p $MNT
+  umount $MNT 2>/dev/null
+}
+
+fdmount() {                              # $1 = ro|rw
+  mount -t vfat -o "$1",shortname=mixed,quiet $FD $MNT 2>/tmp/fdmount.err || {
+    if [ "$1" = rw ] && grep -qi 'read-only\|write-protect' /tmp/fdmount.err; then
+      echo "the floppy is write-protected (slide the tab to cover the hole)" >&2
+    else
+      echo "cannot read the floppy (no disk, or not DOS/FAT-formatted)" >&2
+    fi
+    exit 3; }
+  if [ "$1" = rw ] && awk -v m=$MNT 'BEGIN{r=1} $2==m{split($4,o,","); if (o[1]=="ro") r=0} END{exit r}' /proc/mounts; then
+    umount $MNT
+    echo "the floppy is write-protected (slide the tab to cover the hole)" >&2
+    exit 3
+  fi
+}
+
+case "$cmd" in
+  status)
+    [ -f /tmp/station.ready ] && echo ready=1 || echo ready=0
+    awk '/^MemTotal:/{print "memtotal_kb="$2} /^MemAvailable:/{print "memavail_kb="$2}' /proc/meminfo
+    [ -b $CD ] && echo cd=1 || echo cd=0
+    if dmesg | grep -q 'fd0 is'; then echo floppy=1; else echo floppy=0; fi
+    if [ -e /sys/class/graphics/fb0/virtual_size ]; then
+      echo "screen=$(tr , x < /sys/class/graphics/fb0/virtual_size)"
+    else
+      echo screen=none
+    fi
+    echo "loaded=$(ls /usr/local/tce.installed 2>/dev/null | tr '\n' ',' | sed 's/,$//')"
+    p=$(play_pid); [ -n "$p" ] && echo playing=1 || echo playing=0
+    ;;
+  log)
+    cat /tmp/station.log
+    ;;
+
+  # ------------------------------------------------------------------ discs: read (CD or DVD)
+  toc)
+    need cdparanoia
+    cdparanoia -d $CD -Q 2>&1
+    ;;
+  rip)                                   # WAV of one CD track to stdout
+    num "$1"
+    need cdparanoia
+    exec cdparanoia -d $CD -q -w "$1" -
+    ;;
+  capacity)                              # sectors (2048 bytes) the drive reports for the disc in it
+    disc_release
+    dd if=$CD of=/dev/null bs=2048 count=1 2>/dev/null || { echo "capacity=0"; exit 3; }
+    echo "capacity=$(( $(cat /sys/block/sr0/size) / 4 ))"
+    ;;
+  sector)                                # one raw 2048-byte sector to stdout (16 = ISO 9660 volume descriptor)
+    num "$1"
+    exec dd if=$CD bs=2048 skip="$1" count=1 2>/dev/null
+    ;;
+  readiso)                               # $1 sectors of a data CD/DVD to stdout; bad sectors -> zeros, logged on stderr
+    num "$1"
+    disc_release
+    exec dd if=$CD bs=2048 count="$1" conv=noerror,sync
+    ;;
+  verify)                                # md5 of the first $1 sectors (compare with what was burned)
+    num "$1"
+    disc_release
+    dd if=$CD bs=2048 count="$1" 2>/tmp/verify.err | md5sum
+    ;;
+  eject)
+    play_kill
+    disc_release
+    eject $CD 2>/dev/null || { need cdrtools; cdrecord dev=$CD -eject >/dev/null 2>&1; }
+    ;;
+
+  # ------------------------------------------------------------------ CD: write (needs cdrtools)
+  discinfo)                              # what is in the drive (blank? CD-RW? room left?)
+    disc_release
+    need cdrtools
+    cdrecord dev=$CD -minfo 2>&1 || cdrecord dev=$CD -atip 2>&1
+    ;;
+  blank)                                 # erase a CD-RW (fast = seconds, all = full erase, ~10 min)
+    disc_release
+    need cdrtools
+    cdrecord dev=$CD -v blank="${MODE:-fast}" $SPEED 2>&1
+    ;;
+  burnclear)
+    rm -rf /tmp/burn; mkdir -p /tmp/burn
+    ;;
+  put)                                   # stdin -> /tmp/burn/NN.wav (audio CDs are staged in RAM)
+    case "$1" in [0-9][0-9].wav) ;; *) echo "bad name" >&2; exit 2;; esac
+    mkdir -p /tmp/burn
+    cat > "/tmp/burn/$1"
+    ;;
+  burn)                                  # burn every /tmp/burn/*.wav as one audio CD (finalized), then free the RAM
+    disc_release
+    need cdrtools
+    cd /tmp/burn || exit 2
+    ls ./*.wav >/dev/null 2>&1 || { echo "no tracks"; exit 2; }
+    cdrecord dev=$CD -v -dao $DUMMY $SPEED -audio -pad driveropts=burnfree ./*.wav 2>&1
+    ;;
+  burndata)                              # stdin (an ISO image of TSIZE sectors) -> one data track, finalized
+    [ -n "$TSIZE" ] || { echo "track size missing" >&2; exit 2; }
+    disc_release
+    need cdrtools
+    cdrecord dev=$CD -v -dao $DUMMY $SPEED driveropts=burnfree fs=16m -data tsize="${TSIZE}s" - 2>&1
+    ;;
+
+  # ------------------------------------------------------------------ video DVD (read-only)
+  dvdlist)                               # "name size" for each file in VIDEO_TS
+    disc_mount
+    V=$(video_ts) || exit $?
+    ls -ln "$V" | awk 'NF>=9 {print $9, $5}'
+    ;;
+  dvdfile)                               # one file from VIDEO_TS to stdout (the PC reads the .IFO files)
+    case "$1" in *[!A-Za-z0-9_.]*|'') echo "bad name" >&2; exit 2;; esac
+    disc_mount
+    V=$(video_ts) || exit $?
+    f=$(ls "$V" | grep -ix "$1" | head -n 1)
+    [ -n "$f" ] || { echo "no such file: $1" >&2; exit 2; }
+    exec cat "$V/$f"
+    ;;
+  dvdprobe)                              # 64 sectors from inside title set $1 (to spot CSS copy protection)
+    case "$1" in [0-9][0-9]) ;; *) echo "bad title set" >&2; exit 2;; esac
+    disc_mount
+    V=$(video_ts) || exit $?
+    f=$(title_files "$V" "$1" | head -n 1)
+    [ -n "$f" ] || { echo "title set $1 not found" >&2; exit 2; }
+    exec dd if="$f" bs=2048 skip=2048 count=64 2>/dev/null
+    ;;
+  dvdcat)                                # every VOB of title set $1, joined, to stdout (= the movie as one .vob)
+    case "$1" in [0-9][0-9]) ;; *) echo "bad title set" >&2; exit 2;; esac
+    disc_mount
+    V=$(video_ts) || exit $?
+    files=$(title_files "$V" "$1")
+    [ -n "$files" ] || { echo "title set $1 not found" >&2; exit 2; }
+    k=$SKIP                              # skip=N sectors: start part-way in (for seeking while streaming)
+    for f in $files; do
+      n=$(( $(ls -ln "$f" | awk '{print $5}') / 2048 ))
+      if [ "$k" -ge "$n" ]; then k=$((k - n)); continue; fi
+      if [ "$k" -gt 0 ]; then dd if="$f" bs=2048 skip="$k" 2>/dev/null || exit 0; k=0
+      else cat "$f" || exit 0; fi
+    done
+    ;;
+  dvdplay)                               # play title set $1 on the laptop's own screen + speakers
+    case "$1" in [0-9][0-9]) ;; *) echo "bad title set" >&2; exit 2;; esac
+    [ -e /dev/fb0 ] || { echo "the laptop screen is not in graphics mode (turn on 'Laptop screen' and restart the laptop)" >&2; exit 6; }
+    play_kill
+    disc_mount
+    V=$(video_ts) || exit $?
+    files=$(title_files "$V" "$1")
+    [ -n "$files" ] || { echo "title set $1 not found" >&2; exit 2; }
+    mkdir -p $PLAY
+    if [ ! -x $PLAY/ffmpeg ]; then       # ~52 MB in RAM while a DVD plays; deleted again by dvdstop
+      avail=$(awk '/^MemAvailable:/{print int($2/1024)}' /proc/meminfo)
+      [ "$avail" -ge 90 ] || { echo "not enough free RAM to play ($avail MB free, about 90 MB needed)" >&2; exit 7; }
+      wget -q -O - $MIRROR/play/ffmpeg.gz | gunzip > $PLAY/ffmpeg.part && chmod 755 $PLAY/ffmpeg.part \
+        && mv $PLAY/ffmpeg.part $PLAY/ffmpeg || { rm -f $PLAY/ffmpeg.part; echo "could not fetch the player from the PC" >&2; exit 5; }
+    fi
+    if [ ! -e /dev/dsp ]; then           # sound: kernel drivers from the mirror + the OSS device /dev/dsp
+      need "alsa-modules-$(uname -r)"
+      for m in /sys/bus/pci/devices/*/modalias; do modprobe -q "$(cat "$m")" 2>/dev/null; done
+      modprobe -q snd-pcm-oss 2>/dev/null
+      i=0; while [ ! -e /dev/dsp ] && [ $i -lt 30 ]; do sleep 0.1; i=$((i+1)); done
+    fi
+    W=$(cut -d, -f1 /sys/class/graphics/fb0/virtual_size)
+    H=$(cut -d, -f2 /sys/class/graphics/fb0/virtual_size)
+    case "$(cat /sys/class/graphics/fb0/bits_per_pixel)" in
+      16) PIX=rgb565le ;; 15) PIX=rgb555le ;; 24) PIX=bgr24 ;; *) PIX=bgra ;;
+    esac
+    if [ "$AR" = 169 ]; then AW=16; AH=9; else AW=4; AH=3; fi   # the disc's picture shape (from its IFO file)
+    SW=$W; SH=$(( W * AH / AW / 2 * 2 ))
+    [ $SH -gt $H ] && { SH=$H; SW=$(( H * AW / AH / 2 * 2 )); }
+    VF="scale=$SW:$SH:flags=fast_bilinear,setsar=1,pad=$W:$H:($W-$SW)/2:($H-$SH)/2,format=$PIX"
+    [ -n "$DEINT" ] && VF="yadif=0:-1:1,$VF"
+    IN="concat:$(echo $files | tr ' ' '|')"
+    set -- -map 0:v:0 -vf "$VF" -f fbdev /dev/fb0
+    if [ -e /dev/dsp ]; then
+      AF="aresample=48000"; [ -n "$VOL" ] && AF="volume=$VOL/100,$AF"
+      set -- "$@" -map '0:a:0?' -af "$AF" -ac 2 -f oss /dev/dsp
+    fi
+    echo 0 > /sys/class/graphics/fbcon/cursor_blink 2>/dev/null
+    rm -f $PLAY/progress $PLAY/paused
+    setsid $PLAY/ffmpeg -nostdin -hide_banner -loglevel error -nostats -progress $PLAY/progress \
+      -threads 1 -re -ss "$SS" -fflags +genpts -i "$IN" "$@" > $PLAY/err 2>&1 < /dev/null &
+    echo $! > $PLAY/pid
+    sleep 1
+    if play_pid >/dev/null; then echo "playing"; else cat $PLAY/err >&2; exit 8; fi
+    ;;
+  dvdstatus)                             # playing=0/1 paused=0/1 pos=seconds
+    p=$(play_pid)
+    pos=$(grep '^out_time_us=' $PLAY/progress 2>/dev/null | tail -n 1 | cut -d= -f2)
+    case "$pos" in ''|*[!0-9]*) pos=0 ;; esac
+    echo "playing=$([ -n "$p" ] && echo 1 || echo 0) paused=$([ -f $PLAY/paused ] && echo 1 || echo 0) pos=$((pos / 1000000))"
+    [ -z "$p" ] && [ -s $PLAY/err ] && sed 's/^/err=/' $PLAY/err | tail -n 3
+    ;;
+  dvdpause)
+    p=$(play_pid); [ -n "$p" ] || exit 0
+    if [ -f $PLAY/paused ]; then kill -CONT "$p"; rm -f $PLAY/paused; else kill -STOP "$p"; touch $PLAY/paused; fi
+    ;;
+  dvdstop)                               # stop; without "keep", also delete the player to give its RAM back
+    play_kill
+    [ -e /dev/fb0 ] && dd if=/dev/zero of=/dev/fb0 bs=65536 2>/dev/null
+    if [ -z "$KEEP" ]; then rm -rf $PLAY; disc_release; fi
+    ;;
+
+  # ------------------------------------------------------------------ floppy (kernel driver only)
+  floppy)                                # tar of the floppy's files to stdout
+    fdsetup; fdmount ro
+    tar -C $MNT -cf - .
+    rc=$?
+    umount $MNT
+    exit $rc
+    ;;
+  floppyls)                              # file list + free space
+    fdsetup; fdmount ro
+    echo "== files"
+    (cd $MNT && find . -type f -exec ls -l {} \;)
+    echo "== space"
+    df -k $MNT | tail -1
+    umount $MNT
+    ;;
+  floppyput)                             # stdin tar -> extracted onto the floppy
+    fdsetup; fdmount rw
+    tar -C $MNT -xf - 2>/tmp/fdput.err
+    rc=$?
+    sync
+    df -k $MNT | tail -1
+    umount $MNT || rc=4
+    [ $rc -eq 0 ] || { cat /tmp/fdput.err >&2; grep -qi 'space' /tmp/fdput.err && echo "the floppy is full" >&2; }
+    exit $rc
+    ;;
+  floppyerase)                           # delete every file (keeps the format)
+    fdsetup; fdmount rw
+    rm -rf $MNT/* $MNT/.[!.]* 2>/dev/null
+    sync
+    umount $MNT
+    ;;
+  floppyimg)                             # raw image to stdout (1440 KB or 720 KB), unreadable sectors zero-filled
+    fdsetup
+    if [ "$MODE" = 720 ]; then DEV=/dev/fd0u720; N=1440; else DEV=/dev/fd0u1440; N=2880; fi
+    dd if=$DEV bs=512 count=$N conv=noerror,sync 2>/tmp/fdimg.err
+    ;;
+  floppywrite)                           # stdin (a raw image) -> the whole floppy
+    fdsetup
+    if [ "$MODE" = 720 ]; then DEV=/dev/fd0u720; else DEV=/dev/fd0u1440; fi
+    dd of=$DEV bs=9216 conv=fsync 2>/tmp/fdwrite.err
+    rc=$?
+    if [ $rc -ne 0 ]; then
+      if grep -qi 'read-only\|write-protect\|EROFS' /tmp/fdwrite.err; then echo "the floppy is write-protected" >&2
+      else cat /tmp/fdwrite.err >&2; fi
+    fi
+    exit $rc
+    ;;
+  fdformat)                              # low-level format (for brand-new or badly formatted disks)
+    fdsetup
+    if [ "$MODE" = 720 ]; then DEV=/dev/fd0u720; else DEV=/dev/fd0u1440; fi
+    fdformat -n $DEV 2>&1
+    ;;
+
+  poweroff)
+    play_kill
+    (sleep 1; poweroff) >/dev/null 2>&1 &
+    ;;
+  *)
+    echo "usage: agent status|log|toc|rip N|capacity|sector N|readiso N|verify N|eject" >&2
+    echo "             discinfo|blank [fast|all]|burnclear|put NN.wav|burn [dummy] [speed=N]|burndata Ns [dummy] [speed=N]" >&2
+    echo "             dvdlist|dvdfile NAME|dvdprobe NN|dvdcat NN [skip=N]|dvdplay NN [ss=S] [deint] [vol=N] [ar=43|ar=169]|dvdstatus|dvdpause|dvdstop [keep]" >&2
+    echo "             floppy|floppyls|floppyput|floppyerase|floppyimg [720]|floppywrite [720]|fdformat [720]|poweroff" >&2
+    exit 1
+    ;;
+esac
